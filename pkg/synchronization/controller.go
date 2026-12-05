@@ -1017,6 +1017,24 @@ func (c *controller) synchronize(ctx context.Context, alpha, beta Endpoint) erro
 			skipPolling = false
 		}
 
+		// rm-pg branch gate (see rmpg_gate.go): while closed, don't scan;
+		// re-check shortly. A pending flush request stays pending until a
+		// cycle completes.
+		gateToken, gateErr := c.rmpgGate()
+		if gateErr != nil {
+			c.stateLock.Lock()
+			c.state.Status = Status_WaitingForRescan
+			c.state.LastError = gateErr.Error()
+			c.stateLock.Unlock()
+			select {
+			case <-time.After(rmpgGateWaitDuration):
+			case <-ctx.Done():
+				return errors.New("cancelled during rmpg gate wait")
+			}
+			skipPolling = true
+			continue
+		}
+
 		// Scan both endpoints in parallel and check for errors. If a flush
 		// request is present, then force both endpoints to perform a full
 		// (warm) re-scan rather than using acceleration.
@@ -1045,6 +1063,15 @@ func (c *controller) synchronize(ctx context.Context, alpha, beta Endpoint) erro
 		case <-ctx.Done():
 			return errors.New("cancelled during scanning")
 		default:
+		}
+
+		// rm-pg branch gate: a git operation during the scan (closed gate or
+		// changed token) discards it; the retry waits at the gate above.
+		if token, err := c.rmpgGate(); err != nil || token != gateToken {
+			if err == nil {
+				err = errors.New("waiting: git checkout changed during scan")
+			}
+			αSnapshot, αScanErr, αTryAgain = nil, err, true
 		}
 
 		// Check for scan errors.
